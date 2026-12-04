@@ -8,13 +8,14 @@ import { displayRewardIcon } from '../utils/rewards';
 
 function ParentMode() {
   const { 
-    settings, users, habitTemplates, dailyEntries, rewardTemplates, adHocEntries,
-    addHabitTemplate, updateHabitTemplate, updatePin, updateUser, deleteUser, clearData,
+    users, habitTemplates, dailyEntries, rewardTemplates, adHocEntries,
+    addHabitTemplate, updateHabitTemplate, verifyParentPin, updatePin, updateUser, deleteUser, clearData,
     addRewardTemplate, deleteRewardTemplate, redeemReward, deleteAdHocEntry, toggleDailyHabit
   } = useAppContext();
   
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [pin, setPin] = useState('');
+  const [currentPin, setCurrentPin] = useState('');
   const [activeTab, setActiveTab] = useState<'dashboard' | 'habits' | 'rewards' | 'settings'>('dashboard');
 
 
@@ -63,20 +64,29 @@ function ParentMode() {
   const [rewardSaveStatus, setRewardSaveStatus] = useState<string | null>(null);
   const [newRewardIcon, setNewRewardIcon] = useState(giftEmoji);
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (pin === settings.parentPin) {
-      setIsAuthenticated(true);
-    } else {
-      alert('Incorrect PIN');
+    try {
+      if (await verifyParentPin(pin)) {
+        setIsAuthenticated(true);
+      } else {
+        alert('Incorrect PIN');
+      }
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not verify PIN');
     }
   };
 
   const handleUpdatePin = async () => {
-    if(newPin.length !== 4) return alert('PIN must be 4 characters');
-    await updatePin(newPin);
+    if(!/^\d{4,8}$/.test(newPin)) return alert('PIN must be 4-8 digits');
+    try {
+      await updatePin(currentPin, newPin);
+    } catch (error) {
+      return alert(error instanceof Error ? error.message : 'Failed to update PIN');
+    }
     alert('PIN Updated!');
     setNewPin('');
+    setCurrentPin('');
   };
 
   const handleUpdateProfile = async () => {
@@ -613,7 +623,8 @@ function ParentMode() {
           <div className="glass-panel" style={{ marginBottom: '2rem', display: 'flex', gap: '1rem', alignItems: 'flex-end' }}>
             <div className="input-group" style={{ flex: 1, margin: 0 }}>
               <label>Update Parent PIN</label>
-              <input className="input-field" type="password" placeholder="New PIN" value={newPin} onChange={e => setNewPin(e.target.value)} maxLength={4}/>
+              <input className="input-field" type="password" placeholder="Current PIN" value={currentPin} onChange={e => setCurrentPin(e.target.value)} maxLength={8} style={{ marginBottom: '0.5rem' }}/>
+              <input className="input-field" type="password" placeholder="New PIN (4-8 digits)" value={newPin} onChange={e => setNewPin(e.target.value)} maxLength={8}/>
             </div>
             <button className="btn btn-outline" onClick={handleUpdatePin}>Change</button>
           </div>
@@ -623,8 +634,9 @@ function ParentMode() {
           <h3 style={{ color: '#ef4444', marginBottom: '1rem' }}>Danger Zone</h3>
           <button className="btn btn-outline" style={{ borderColor: '#ef4444', color: '#ef4444', width: '100%' }} onClick={() => {
             if(window.confirm("Are you sure? This will permanently wipe all users and habits!")) {
-              clearData();
-              window.location.href = '/';
+              clearData()
+                .then(() => { window.location.href = '/'; })
+                .catch((error) => alert(error instanceof Error ? error.message : 'Reset failed'));
             }
           }}>
             Factory Reset App Data

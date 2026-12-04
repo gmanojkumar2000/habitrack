@@ -30,7 +30,8 @@ interface SyncResult {
 }
 
 interface AppContextType extends AppState {
-  updatePin: (newPin: string) => Promise<void>;
+  verifyParentPin: (pin: string) => Promise<boolean>;
+  updatePin: (currentPin: string, newPin: string) => Promise<void>;
   addUser: (name: string, avatar: string, colorTheme: string) => Promise<void>;
   updateUser: (id: string, updates: Partial<User>) => Promise<void>;
   deleteUser: (id: string) => Promise<void>;
@@ -52,7 +53,7 @@ interface AppContextType extends AppState {
 }
 
 const defaultState: AppState = {
-  settings: { parentPin: '0000', badgeExpansionStartedAt: 0 },
+  settings: { parentPinSet: true, badgeExpansionStartedAt: 0 },
   users: [],
   currentUser: null,
   habitTemplates: [],
@@ -136,6 +137,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isLoaded, setIsLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const stateRef = useRef<AppState>(defaultState);
+  // Parent token is kept in memory only (never localStorage).
+  const parentTokenRef = useRef<string | null>(null);
 
   useEffect(() => {
     const loadData = async () => {
@@ -220,12 +223,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     void commitState(nextState);
   };
 
-  const updatePin = async (newPin: string) => {
-    const prev = stateRef.current;
-    await commitState({
-      ...prev,
-      settings: { ...prev.settings, parentPin: newPin }
+  const verifyParentPin = async (pin: string): Promise<boolean> => {
+    const response = await fetch('/api/parent/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin })
     });
+    if (response.status === 429) {
+      throw new Error('Too many incorrect attempts. Please try again later.');
+    }
+    if (!response.ok) return false;
+    const data = await response.json();
+    parentTokenRef.current = typeof data.token === 'string' ? data.token : null;
+    return Boolean(data.ok);
+  };
+
+  const updatePin = async (currentPin: string, newPin: string) => {
+    const response = await fetch('/api/parent/pin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPin, newPin })
+    });
+    if (response.status === 429) {
+      throw new Error('Too many incorrect attempts. Please try again later.');
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || 'Failed to update PIN');
+    }
   };
 
   const addHabitTemplate = async (template: Omit<HabitTemplate, 'id' | 'createdAt'>) => {
@@ -390,7 +415,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const clearData = async () => {
-    await commitState(defaultState);
+    const response = await fetch('/api/state', {
+      method: 'DELETE',
+      headers: { 'X-Parent-Token': parentTokenRef.current || '' }
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to reset server database (${response.status})`);
+    }
+    const resetState = normalizeState(await response.json());
+    stateRef.current = resetState;
+    setState(resetState);
   };
 
   const badgeCelebration = state.currentUser
@@ -429,7 +463,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   return (
     <AppContext.Provider value={{
       ...state,
-      updatePin, addUser, updateUser, deleteUser, switchUser,
+      verifyParentPin, updatePin, addUser, updateUser, deleteUser, switchUser,
       addHabitTemplate, updateHabitTemplate, toggleDailyHabit,
       addAdHocEntry, deleteAdHocEntry, addRewardTemplate, updateRewardTemplate, deleteRewardTemplate, redeemReward,
       saveLocalDataBackup, syncLocalData, clearData,

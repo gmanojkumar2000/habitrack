@@ -1,5 +1,5 @@
 export interface GlobalSettings {
-  parentPin: string;
+  parentPinSet?: boolean;
   badgeExpansionStartedAt: number;
 }
 

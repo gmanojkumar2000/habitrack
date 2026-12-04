@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import initSqlJs from 'sql.js';
@@ -101,7 +102,7 @@ const additionalDefaultQuotes = [
 ];
 
 const defaultState = {
-  settings: { parentPin: '0000', badgeExpansionStartedAt: Date.now() },
+  settings: { parentPin: '0000', badgeExpansionStartedAt: Date.now() }, // parentPin is only the initial default; it is stored hashed
   users: [],
   currentUser: null,
   habitTemplates: [],
@@ -309,6 +310,8 @@ export async function initDatabase(options = {}) {
     VALUES (?, ?, ?)
   `, ['badge_expansion_started_at', String(now), now]);
   
+  migrateParentPin();
+
   // Migrations
   try { db.exec("ALTER TABLE habit_templates ADD COLUMN frequency TEXT NOT NULL DEFAULT 'daily'"); } catch (e) {}
   try { db.exec("ALTER TABLE ad_hoc_entries ADD COLUMN related_habit_id TEXT"); } catch (e) {}
@@ -318,6 +321,56 @@ export async function initDatabase(options = {}) {
   persistDatabase();
 
   return { dbPath };
+}
+
+const PIN_PATTERN = /^\d{4,8}$/;
+
+export function isValidPin(pin) {
+  return typeof pin === 'string' && PIN_PATTERN.test(pin);
+}
+
+export function hashPin(pin) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(pin, salt, 32);
+  return `scrypt$${salt.toString('base64url')}$${hash.toString('base64url')}`;
+}
+
+function isPinHash(value) {
+  return typeof value === 'string' && /^scrypt\$[\w-]+\$[\w-]+$/.test(value);
+}
+
+function readStoredPin() {
+  const rows = selectAll('SELECT value FROM settings WHERE key = ?', ['parent_pin']);
+  return rows.length ? rows[0].value : null;
+}
+
+function writeStoredPin(value) {
+  run(insertSettingsSql, ['parent_pin', value, Date.now()]);
+}
+
+// Hash a legacy plaintext PIN in place; make sure a hashed PIN always exists.
+function migrateParentPin() {
+  const stored = readStoredPin();
+  if (isPinHash(stored)) return;
+  writeStoredPin(hashPin(isValidPin(stored) ? stored : defaultState.settings.parentPin));
+}
+
+export function verifyParentPin(pin) {
+  assertReady();
+  if (!isValidPin(pin)) return false;
+  const stored = readStoredPin();
+  if (!isPinHash(stored)) return false;
+  const [, saltB64, hashB64] = stored.split('$');
+  const expected = Buffer.from(hashB64, 'base64url');
+  const actual = crypto.scryptSync(pin, Buffer.from(saltB64, 'base64url'), expected.length);
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+export function setParentPin(newPin) {
+  assertReady();
+  if (!isValidPin(newPin)) throw new Error('PIN must be 4-8 digits');
+  writeStoredPin(hashPin(newPin));
+  persistDatabase();
 }
 
 export function getSchema() {
@@ -348,7 +401,7 @@ export function getState() {
 
   return {
     settings: {
-      parentPin: settingsMap.parent_pin || defaultState.settings.parentPin,
+      parentPinSet: isPinHash(settingsMap.parent_pin),
       badgeExpansionStartedAt: Number(
         settingsMap.badge_expansion_started_at || defaultState.settings.badgeExpansionStartedAt
       )
@@ -434,10 +487,15 @@ export function getState() {
   };
 }
 
-export function replaceState(inputState) {
+export function replaceState(inputState, { resetPin = false } = {}) {
   assertReady();
   const state = normalizeState(inputState);
   const now = Date.now();
+  // The PIN can only change through setParentPin; incoming PIN fields are ignored.
+  const existingPin = readStoredPin();
+  const pinToStore = !resetPin && isPinHash(existingPin)
+    ? existingPin
+    : hashPin(defaultState.settings.parentPin);
 
   db.exec('BEGIN IMMEDIATE TRANSACTION');
   try {
@@ -452,7 +510,7 @@ export function replaceState(inputState) {
       DELETE FROM quotes;
     `);
 
-    run(insertSettingsSql, ['parent_pin', state.settings.parentPin, now]);
+    run(insertSettingsSql, ['parent_pin', pinToStore, now]);
     run(insertSettingsSql, [
       'badge_expansion_started_at',
       String(state.settings.badgeExpansionStartedAt),
@@ -556,7 +614,7 @@ export function replaceState(inputState) {
 }
 
 export function clearState() {
-  return replaceState(defaultState);
+  return replaceState(defaultState, { resetPin: true });
 }
 
 function normalizeState(inputState = {}) {
@@ -571,7 +629,6 @@ function normalizeState(inputState = {}) {
 
   return {
     settings: {
-      parentPin: String(state.settings.parentPin || defaultState.settings.parentPin),
       badgeExpansionStartedAt: Number(
         state.settings.badgeExpansionStartedAt ?? defaultState.settings.badgeExpansionStartedAt
       )
